@@ -235,7 +235,10 @@ async function handleCreate(request, env, identity) {
     throw new BadRequest("size must be a non-negative number");
   }
 
-  const partSize = computePartSize(size);
+  // Proxied parts pass through the Worker, so they must stay under the Workers
+  // request body limit (100 MB on Free/Pro). Only presigned parts use the
+  // dynamic 300 MiB+ sizing.
+  const partSize = hasPresignedConfig(env) ? computePartSize(size) : DEFAULT_PART_SIZE;
   const partCount = Math.max(1, Math.ceil(size / partSize));
 
   const overwrite = body.overwrite === true;

@@ -88,6 +88,9 @@ npx wrangler r2 bucket create <bucket-name>
 npx wrangler secret put R2_ACCESS_KEY_ID
 npx wrangler secret put R2_SECRET_ACCESS_KEY
 
+# 4b. Add a CORS policy to the bucket (required for presigned uploads)
+#     See "Bucket CORS policy" below.
+
 # 5. Local development — uses LOCAL R2 storage, never touches the real bucket.
 #    Note: presigned uploads are not available locally (no R2 secrets in local
 #    mode); uploads use the legacy proxied path.
@@ -132,8 +135,55 @@ This removes Worker CPU/memory limits from the upload path and enables much high
 throughput for large files.
 
 **Fallback:** When any credential is missing, `hasPresignedConfig()` returns `false`
-and the client uses the legacy proxied path (parts are PUT through the Worker). This
-is useful for local development but has Worker size limits for very large files.
+and the client uses the legacy proxied path (parts are PUT through the Worker). Because
+every part passes through the Worker, it must fit under the Workers request body limit
+(100 MB on Free/Pro, 200 MB Business, 500 MB Enterprise). The proxied path therefore
+uses fixed **50 MiB** parts instead of the dynamic 300 MiB+ sizing, which caps proxied
+uploads at about 488 GiB (50 MiB × 10,000 parts). This path is meant for local development;
+set the R2 credentials for production.
+
+### Bucket CORS policy
+
+Presigned uploads send bytes from the browser straight to
+`{CF_ACCOUNT_ID}.r2.cloudflarestorage.com`, a different origin from the Worker. Browsers
+block that unless the **bucket** allows it. The client also reads each part's `ETag`
+response header to complete the multipart upload, and browsers hide that header unless
+the bucket exposes it. Without this policy, every presigned upload fails in the browser.
+
+Add this rule in the Cloudflare dashboard (R2 → your bucket → Settings → CORS policy),
+replacing the origin with the Worker's hostname:
+
+```json
+[
+  {
+    "AllowedOrigins": ["https://<your-worker-hostname>"],
+    "AllowedMethods": [
+      "PUT",
+      "GET",
+      "HEAD"
+    ],
+    "AllowedHeaders": [
+      "Content-Type",
+      "Content-Length",
+      "x-amz-content-sha256",
+      "x-amz-date",
+      "x-amz-meta-uploaded-by",
+      "x-amz-meta-uploaded-at"
+    ],
+    "ExposeHeaders": [
+      "ETag"
+    ],
+    "MaxAgeSeconds": 86400
+  }
+]
+```
+
+- `x-amz-meta-uploaded-by` / `x-amz-meta-uploaded-at` are sent on single-file presigned
+  PUTs (≤ 50 MiB) to record the uploader. Leaving them out breaks small uploads.
+- `ExposeHeaders: ["ETag"]` is required for multipart; without it the ETag reads as
+  `null` and `/api/upload/complete` fails.
+- This is the bucket's own CORS setting, not a Worker handling CORS. The legacy
+  proxied path is same-origin and does not need it.
 
 ## Upload prefix (optional confinement)
 
@@ -186,7 +236,7 @@ cleared on resume after a pause.
 
 ### Legacy proxied path (fallback without R2 credentials)
 
-The browser slices the file and the Worker proxies each part to R2:
+The browser slices the file into fixed 50 MiB parts and the Worker proxies each part to R2:
 
 ```
 POST /api/upload/create    {key, size, contentType}  → {uploadId, partSize, partCount}
@@ -203,7 +253,8 @@ returns the signed URL.
 
 ### Dynamic part sizing
 
-Part size is computed as `max(300 MiB, ceil(fileSize / 9500))`:
+On the presigned path, part size is computed as `max(300 MiB, ceil(fileSize / 9500))`
+(the proxied path always uses 50 MiB):
 
 | File size | Part size | Parts | Concurrency |
 |---|---|---|---|
@@ -277,7 +328,7 @@ public/style.css      Themed styles (CSS custom properties)
 | | |
 |---|---|
 | Max object | ~4.4 TiB (300 MiB × 9,500 parts; scales dynamically for larger files) |
-| Part size | 300 MiB floor, scales up for files > 2.78 TiB |
+| Part size | Presigned: 300 MiB floor, scales up for files > 2.78 TiB. Proxied: fixed 50 MiB |
 | Workers in flight | 4–12 per file (based on part size), files upload one at a time |
 | Part retries | 3, exponential backoff (waits for network on offline) |
 | Max key length | 1024 bytes |
